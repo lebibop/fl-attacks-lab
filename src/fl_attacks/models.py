@@ -4,7 +4,6 @@ from torch import Tensor, nn
 
 
 def _validate_positive(value: int, name: str) -> int:
-    """Проверяет положительный целочисленный параметр."""
     normalized = int(value)
 
     if normalized <= 0:
@@ -14,7 +13,6 @@ def _validate_positive(value: int, name: str) -> int:
 
 
 def _group_count(num_channels: int) -> int:
-    """Выбирает максимальное число групп, делящее число каналов."""
     for num_groups in (8, 4, 2, 1):
         if num_channels % num_groups == 0:
             return num_groups
@@ -23,7 +21,6 @@ def _group_count(num_channels: int) -> int:
 
 
 def _normalization(num_channels: int) -> nn.GroupNorm:
-    """Создаёт GroupNorm для заданного числа каналов."""
     return nn.GroupNorm(
         num_groups=_group_count(num_channels),
         num_channels=num_channels,
@@ -31,7 +28,7 @@ def _normalization(num_channels: int) -> nn.GroupNorm:
 
 
 class ResidualBlock(nn.Module):
-    """Остаточный блок из двух свёрток."""
+    """Остаточный блок со свёртками и GroupNorm."""
 
     def __init__(
         self,
@@ -89,7 +86,6 @@ class ResidualBlock(nn.Module):
         self.activation = nn.ReLU(inplace=True)
 
     def forward(self, inputs: Tensor) -> Tensor:
-        """Объединяет основной и остаточный пути."""
         residual = self.skip_path(inputs)
         features = self.main_path(inputs)
 
@@ -97,12 +93,7 @@ class ResidualBlock(nn.Module):
 
 
 class CNN(nn.Module):
-    """
-    Компактная универсальная CNN с остаточными блоками.
-
-    Архитектура рассчитана на небольшие изображения и подходит для
-    MNIST, FashionMNIST, CIFAR-10 и CIFAR-100.
-    """
+    """Компактная остаточная CNN для MNIST, FashionMNIST и CIFAR."""
 
     FEATURE_DIM = 128
 
@@ -178,7 +169,6 @@ class CNN(nn.Module):
         self._initialize_weights()
 
     def _initialize_weights(self) -> None:
-        """Инициализирует обучаемые параметры сети."""
         for module in self.modules():
             if isinstance(module, nn.Conv2d):
                 nn.init.kaiming_normal_(
@@ -205,7 +195,6 @@ class CNN(nn.Module):
                     nn.init.zeros_(module.bias)
 
     def _validate_inputs(self, inputs: Tensor) -> None:
-        """Проверяет размерность и число каналов входного тензора."""
         if inputs.ndim != 4:
             raise ValueError(
                 "Expected input shape [N, C, H, W], "
@@ -221,7 +210,6 @@ class CNN(nn.Module):
             )
 
     def forward(self, inputs: Tensor) -> Tensor:
-        """Возвращает логиты классов."""
         self._validate_inputs(inputs)
 
         features = self.stem(inputs)
@@ -235,7 +223,6 @@ def create_model(
     in_channels: int,
     num_classes: int,
 ) -> CNN:
-    """Создаёт модель по автоматически определённым параметрам датасета."""
     return CNN(
         in_channels=in_channels,
         num_classes=num_classes,

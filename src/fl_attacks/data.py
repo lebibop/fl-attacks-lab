@@ -1,6 +1,9 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence, Sized
+import hashlib
+import json
+import os
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Final
@@ -9,12 +12,12 @@ import numpy as np
 import torch
 from torch.utils.data import DataLoader, Dataset
 from torchvision import datasets, transforms
+from PIL import Image
 
 from fl_attacks.constants import Datasets
 
 
 def _dataset_length(dataset: Dataset) -> int:
-    """Безопасно возвращает количество объектов в датасете."""
     if not isinstance(dataset, Sized):
         raise TypeError("Dataset must implement __len__")
     return len(dataset)
@@ -22,16 +25,12 @@ def _dataset_length(dataset: Dataset) -> int:
 
 @dataclass(frozen=True)
 class ClientLoaders:
-    """Загрузчики обучающих и валидационных данных клиента."""
-
     train: DataLoader
     val: DataLoader
 
 
 @dataclass(frozen=True)
 class DatasetSpec:
-    """Параметры загрузки и нормализации датасета."""
-
     factory: Callable[..., Dataset]
     mean: tuple[float, ...]
     std: tuple[float, ...]
@@ -39,14 +38,11 @@ class DatasetSpec:
 
 @dataclass(frozen=True)
 class DatasetMetadata:
-    """Автоматически определённые характеристики датасета."""
-
     in_channels: int
     num_classes: int
     class_names: tuple[str, ...]
 
 
-# Настройки поддерживаемых датасетов.
 DATASET_SPECS: Final[dict[str, DatasetSpec]] = {
     Datasets.MNIST: DatasetSpec(
         factory=datasets.MNIST,
@@ -72,7 +68,7 @@ DATASET_SPECS: Final[dict[str, DatasetSpec]] = {
 
 
 class IndexedSubset(Dataset):
-    """Подмножество датасета с доступом к исходным индексам и меткам."""
+    """Подмножество изображений с сохранением исходных меток."""
 
     def __init__(
         self,
@@ -102,7 +98,6 @@ class IndexedSubset(Dataset):
 
 
 def _dataset_spec(dataset_name: str) -> DatasetSpec:
-    """Возвращает настройки выбранного датасета."""
     normalized_name = dataset_name.lower()
 
     try:
@@ -116,7 +111,6 @@ def _dataset_spec(dataset_name: str) -> DatasetSpec:
 
 
 def _validate_partition_count(num_clients: int) -> None:
-    """Проверяет корректность количества клиентов."""
     if num_clients <= 0:
         raise ValueError("num_clients must be greater than zero")
 
@@ -125,7 +119,6 @@ def _validate_partition_id(
     partition_id: int,
     num_partitions: int,
 ) -> None:
-    """Проверяет корректность идентификатора клиентской партиции."""
     _validate_partition_count(num_partitions)
 
     if not 0 <= partition_id < num_partitions:
@@ -136,7 +129,6 @@ def _validate_partition_id(
 
 
 def dataset_transform(dataset_name: str) -> transforms.Compose:
-    """Создаёт преобразование и нормализацию выбранного датасета."""
     spec = _dataset_spec(dataset_name)
 
     return transforms.Compose(
@@ -147,37 +139,106 @@ def dataset_transform(dataset_name: str) -> transforms.Compose:
     )
 
 
-def load_dataset(
-    dataset_name: str,
-    root: str | Path,
-    train: bool,
-) -> Dataset:
-    """Загружает обучающую или тестовую часть датасета."""
+# mmap-кэш исключает отдельные копии CIFAR в клиентских процессах.
+_CACHE_VERSION = "v1"
+
+
+class MemoryMappedCIFAR(Dataset):
+    """CIFAR с отображением изображений в память между процессами."""
+
+    def __init__(self, images: Path, targets: Path, metadata: Path,
+                 transform: Callable[..., Any]) -> None:
+        self.data = np.load(images, mmap_mode="r", allow_pickle=False)
+        self.targets = np.load(targets, mmap_mode="r", allow_pickle=False)
+        info = json.loads(metadata.read_text(encoding="utf-8"))
+        self.classes = info["classes"]
+        self.class_to_idx = {name: i for i, name in enumerate(self.classes)}
+        self.transform = transform
+
+    def __len__(self) -> int:
+        return len(self.targets)
+
+    def __getitem__(self, index: int) -> tuple[torch.Tensor, int]:
+        image = Image.fromarray(self.data[index])
+        if self.transform is not None:
+            image = self.transform(image)
+        return image, int(self.targets[index])
+
+
+def _cache_dir(root: str | Path) -> Path:
+    return Path(root) / ".fl_attacks_cache_v1"
+
+
+def _cifar_cache_paths(dataset_name: str, root: str | Path,
+                       train: bool) -> tuple[Path, Path, Path]:
+    prefix = f"{dataset_name.lower()}_{'train' if train else 'test'}"
+    folder = _cache_dir(root)
+    return (folder / f"{prefix}_images.npy",
+            folder / f"{prefix}_targets.npy",
+            folder / f"{prefix}_metadata.json")
+
+
+def _cifar_cache_ready(dataset_name: str, root: str | Path,
+                       train: bool) -> bool:
+    images, targets, metadata = _cifar_cache_paths(dataset_name, root, train)
+    return images.is_file() and targets.is_file() and metadata.is_file()
+
+
+def _atomic_npy(path: Path, value: np.ndarray) -> None:
+    temp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+    try:
+        with temp.open("wb") as file:
+            np.save(file, value, allow_pickle=False)
+        os.replace(temp, path)
+    finally:
+        temp.unlink(missing_ok=True)
+
+
+def _prepare_cifar_cache(dataset_name: str, root: str | Path,
+                         train: bool) -> None:
+    if _cifar_cache_ready(dataset_name, root, train):
+        return
     spec = _dataset_spec(dataset_name)
+    dataset = spec.factory(root=str(root), train=train, download=True,
+                           transform=dataset_transform(dataset_name))
+    images, targets, metadata = _cifar_cache_paths(dataset_name, root, train)
+    images.parent.mkdir(parents=True, exist_ok=True)
+    _atomic_npy(images, np.asarray(dataset.data, dtype=np.uint8))
+    _atomic_npy(targets, np.asarray(extract_targets(dataset), dtype=np.int64))
+    temp = metadata.with_name(f"{metadata.name}.{os.getpid()}.tmp")
+    try:
+        temp.write_text(json.dumps({"classes": list(dataset.classes)},
+                                   ensure_ascii=False), encoding="utf-8")
+        os.replace(temp, metadata)
+    finally:
+        temp.unlink(missing_ok=True)
 
-    return spec.factory(
-        root=str(Path(root)),
-        train=train,
-        download=True,
-        transform=dataset_transform(dataset_name),
-    )
+
+def load_dataset(dataset_name: str, root: str | Path, train: bool) -> Dataset:
+    normalized = dataset_name.lower()
+    if normalized in (Datasets.CIFAR10, Datasets.CIFAR100) and \
+            _cifar_cache_ready(normalized, root, train):
+        images, targets, metadata = _cifar_cache_paths(normalized, root, train)
+        return MemoryMappedCIFAR(images, targets, metadata,
+                                 transform=dataset_transform(normalized))
+    spec = _dataset_spec(normalized)
+    return spec.factory(root=str(Path(root)), train=train, download=True,
+                        transform=dataset_transform(normalized))
 
 
-def download_dataset(
-    dataset_name: str,
-    root: str | Path,
-) -> None:
-    """Заранее загружает обучающую и тестовую части датасета."""
-    for train in (True, False):
-        load_dataset(
-            dataset_name=dataset_name,
-            root=root,
-            train=train,
-        )
+def download_dataset(dataset_name: str, root: str | Path) -> None:
+    """Загружает данные при отсутствии кэша и подготавливает mmap-файлы."""
+    normalized = dataset_name.lower()
+    if normalized in (Datasets.CIFAR10, Datasets.CIFAR100):
+        for train in (True, False):
+            _prepare_cifar_cache(normalized, root, train)
+    else:
+        for train in (True, False):
+            load_dataset(dataset_name=normalized, root=root, train=train)
 
 
 def extract_targets(dataset: Dataset) -> np.ndarray:
-    """Извлекает метки из targets/labels, включая обёрнутые датасеты."""
+    """Извлекает метки из исходного или обёрнутого набора данных."""
     current: Dataset | None = dataset
     visited: set[int] = set()
 
@@ -201,7 +262,6 @@ def extract_targets(dataset: Dataset) -> np.ndarray:
 
 
 def extract_class_names(dataset: Dataset) -> tuple[str, ...]:
-    """Автоматически определяет названия классов датасета."""
     current: Dataset | None = dataset
     visited: set[int] = set()
 
@@ -232,7 +292,6 @@ def extract_class_names(dataset: Dataset) -> tuple[str, ...]:
 
 
 def _extract_image_tensor(sample: Any) -> torch.Tensor:
-    """Извлекает изображение из элемента датасета."""
     image = sample
 
     if isinstance(sample, (tuple, list)):
@@ -255,7 +314,6 @@ def _extract_image_tensor(sample: Any) -> torch.Tensor:
 
 
 def extract_in_channels(dataset: Dataset) -> int:
-    """Автоматически определяет количество каналов изображения."""
     if _dataset_length(dataset) == 0:
         raise ValueError("Cannot inspect an empty dataset")
 
@@ -273,7 +331,6 @@ def extract_in_channels(dataset: Dataset) -> int:
 
 
 def dataset_metadata(dataset: Dataset) -> DatasetMetadata:
-    """Определяет каналы, число классов и названия классов."""
     class_names = extract_class_names(dataset)
 
     if len(class_names) <= 1:
@@ -293,7 +350,6 @@ def iid_partitions(
     num_clients: int,
     seed: int,
 ) -> list[np.ndarray]:
-    """Случайно и равномерно распределяет объекты между клиентами."""
     _validate_partition_count(num_clients)
 
     if num_items < 0:
@@ -317,7 +373,6 @@ def _sample_dirichlet_partition(
     alpha: float,
     rng: np.random.Generator,
 ) -> list[list[int]]:
-    """Создаёт один вариант Non-IID-разбиения по распределению Дирихле."""
     client_indices: list[list[int]] = [[] for _ in range(num_clients)]
 
     for class_id in np.unique(labels):
@@ -342,7 +397,6 @@ def _shuffle_client_partitions(
     partitions: list[list[int]],
     seed: int,
 ) -> list[np.ndarray]:
-    """Перемешивает объекты внутри каждой клиентской партиции."""
     result: list[np.ndarray] = []
 
     for client_id, indices in enumerate(partitions):
@@ -362,7 +416,7 @@ def dirichlet_partitions(
     seed: int,
     max_attempts: int = 100,
 ) -> list[np.ndarray]:
-    """Распределяет данные между клиентами по распределению Дирихле."""
+    """Формирует воспроизводимые неоднородные клиентские разбиения."""
     _validate_partition_count(num_clients)
 
     if alpha <= 0:
@@ -416,7 +470,6 @@ def make_partitions(
     alpha: float,
     seed: int,
 ) -> list[np.ndarray]:
-    """Создаёт IID- или Dirichlet-разбиение датасета."""
     mode = partition.lower()
 
     if mode == "iid":
@@ -442,7 +495,6 @@ def _split_train_validation_indices(
     val_fraction: float,
     seed: int,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Разделяет клиентские индексы на обучение и валидацию."""
     if not 0.0 <= val_fraction <= 1.0:
         raise ValueError("val_fraction must be between 0 and 1")
 
@@ -468,6 +520,45 @@ def _split_train_validation_indices(
     return train_indices, val_indices
 
 
+def _partition_cache_path(dataset_name: str, data_root: str | Path,
+                          num_partitions: int, partition: str,
+                          dirichlet_alpha: float, val_fraction: float,
+                          seed: int) -> Path:
+    options = (dataset_name.lower(), num_partitions, partition.lower(),
+               float(dirichlet_alpha), float(val_fraction), int(seed))
+    fingerprint = hashlib.sha256(repr(options).encode("utf-8")).hexdigest()[:16]
+    return _cache_dir(data_root) / f"partitions_{fingerprint}.npz"
+
+
+def prepare_client_partitions(dataset_name: str, data_root: str | Path,
+                              num_partitions: int, partition: str,
+                              dirichlet_alpha: float, val_fraction: float,
+                              seed: int) -> Path:
+    """Кэширует обучающие и валидационные индексы клиентов."""
+    path = _partition_cache_path(dataset_name, data_root, num_partitions,
+                                 partition, dirichlet_alpha, val_fraction, seed)
+    if path.is_file():
+        return path
+    dataset = load_dataset(dataset_name, data_root, train=True)
+    partition_indices = make_partitions(extract_targets(dataset), num_partitions,
+                                        partition, dirichlet_alpha, seed)
+    output: dict[str, np.ndarray] = {}
+    for client_id, indexes in enumerate(partition_indices):
+        train_indexes, val_indexes = _split_train_validation_indices(
+            indexes, val_fraction, seed + 20_000 + client_id)
+        output[f"train_{client_id}"] = train_indexes
+        output[f"val_{client_id}"] = val_indexes
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+    try:
+        with temp.open("wb") as file:
+            np.savez(file, **output)
+        os.replace(temp, path)
+    finally:
+        temp.unlink(missing_ok=True)
+    return path
+
+
 def load_client_datasets(
     dataset_name: str,
     data_root: str | Path,
@@ -478,7 +569,7 @@ def load_client_datasets(
     val_fraction: float,
     seed: int,
 ) -> tuple[IndexedSubset, IndexedSubset]:
-    """Загружает локальные обучающие и валидационные данные клиента."""
+    """Возвращает клиентские выборки с учётом кэша разбиений."""
     _validate_partition_id(
         partition_id=partition_id,
         num_partitions=num_partitions,
@@ -490,28 +581,28 @@ def load_client_datasets(
         train=True,
     )
 
-    partitions = make_partitions(
-        labels=extract_targets(dataset),
-        num_clients=num_partitions,
-        partition=partition,
-        alpha=dirichlet_alpha,
-        seed=seed,
-    )
-
-    client_indices = partitions[partition_id]
-
-    try:
-        train_indices, val_indices = _split_train_validation_indices(
-            indices=client_indices,
-            val_fraction=val_fraction,
-            seed=seed + 20_000 + partition_id,
-        )
-    except RuntimeError as error:
-        raise RuntimeError(
-            f"Client {partition_id} received "
-            f"only {len(client_indices)} samples; "
-            "increase dirichlet-alpha or reduce num-clients"
-        ) from error
+    cache_path = _partition_cache_path(dataset_name, data_root, num_partitions,
+                                       partition, dirichlet_alpha, val_fraction,
+                                       seed)
+    if cache_path.is_file():
+        with np.load(cache_path, allow_pickle=False) as cached:
+            train_indices = cached[f"train_{partition_id}"]
+            val_indices = cached[f"val_{partition_id}"]
+    else:
+        # При прямом запуске клиента кэш разбиений может отсутствовать.
+        partitions = make_partitions(
+            labels=extract_targets(dataset), num_clients=num_partitions,
+            partition=partition, alpha=dirichlet_alpha, seed=seed)
+        client_indices = partitions[partition_id]
+        try:
+            train_indices, val_indices = _split_train_validation_indices(
+                indices=client_indices, val_fraction=val_fraction,
+                seed=seed + 20_000 + partition_id)
+        except RuntimeError as error:
+            raise RuntimeError(
+                f"Client {partition_id} received only {len(client_indices)} "
+                "samples; increase dirichlet-alpha or reduce num-clients"
+            ) from error
 
     return (
         IndexedSubset(dataset, train_indices),
@@ -526,7 +617,7 @@ def make_loader(
     seed: int,
     device: torch.device,
 ) -> DataLoader:
-    """Создаёт воспроизводимый загрузчик данных."""
+    """Создаёт воспроизводимый DataLoader для CPU или CUDA."""
     if batch_size <= 0:
         raise ValueError("batch_size must be greater than zero")
 
@@ -554,7 +645,6 @@ def load_client_loaders(
     seed: int,
     device: torch.device,
 ) -> ClientLoaders:
-    """Создаёт обучающий и валидационный загрузчики клиента."""
     train_dataset, val_dataset = load_client_datasets(
         dataset_name=dataset_name,
         data_root=data_root,
@@ -590,7 +680,6 @@ def load_test_loader(
     batch_size: int,
     device: torch.device,
 ) -> DataLoader:
-    """Создаёт загрузчик общего тестового датасета."""
     dataset = load_dataset(
         dataset_name=dataset_name,
         root=data_root,

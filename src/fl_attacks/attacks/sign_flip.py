@@ -6,7 +6,7 @@ from .base import ModelAttack, validate_positive
 
 
 class SignFlipAttack(ModelAttack):
-    """Инвертирует направление обновления и усиливает его."""
+    """Инвертирует и масштабирует направление обновления."""
 
     def __init__(self, scale: float) -> None:
         self.scale = validate_positive(scale, "model-attack-scale")

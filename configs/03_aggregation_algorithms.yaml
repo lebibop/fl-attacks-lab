@@ -1,0 +1,150 @@
+# Исследование 3. Устойчивость алгоритмов агрегации при 4 атакующих.
+# Все сценарии используют единый протокол обучения и фиксированную силу атаки.
+
+defaults:
+  dataset: cifar10
+  data-root: data
+  num-clients: 20
+  fraction-train: 1.0
+  fraction-evaluate: 1.0
+  strategy: fedavg
+  learning-rate: 0.02
+  momentum: 0.9
+  weight-decay: 0.0001
+  local-epochs: 2
+  batch-size: 64
+  partition: dirichlet
+  dirichlet-alpha: 1.0
+  val-fraction: 0.1
+  malicious-fraction: 0.2
+  attack-start-round: 21
+  attack-end-round: -1
+  seed: 42
+  num-server-rounds: 100
+  server-learning-rate: 1.0
+  server-momentum: 0.9
+  fedopt-client-learning-rate: 0.1
+  fedopt-beta-1: 0.9
+  fedopt-beta-2: 0.99
+  fedopt-tau: 0.001
+  trimmed-beta: 0.2
+
+experiments:
+
+  # FedAvgM: momentum=0.9; серверный шаг=0.2.
+
+  - name: clean_fedavgm
+    attack: none
+    malicious-fraction: 0.0
+    strategy: fedavgm
+    server-learning-rate: 0.2
+
+  - name: sign_flip_fedavgm
+    attack: sign_flip
+    strategy: fedavgm
+    server-learning-rate: 0.2
+    model-attack-scale: 2.0
+
+  - name: gaussian_noise_fedavgm
+    attack: gaussian_noise
+    strategy: fedavgm
+    server-learning-rate: 0.2
+    noise-std: 5.0
+
+  - name: scaling_fedavgm
+    attack: scaling
+    strategy: fedavgm
+    server-learning-rate: 0.2
+    scaling-factor: 10.0
+
+  - name: random_update_fedavgm
+    attack: random_update
+    strategy: fedavgm
+    server-learning-rate: 0.2
+    random-update-scale: 5.0
+
+  # FedAdam: серверный шаг=0.1; адаптивные моменты.
+
+  - name: clean_fedadam
+    attack: none
+    malicious-fraction: 0.0
+    strategy: fedadam
+    server-learning-rate: 0.1
+
+  - name: sign_flip_fedadam
+    attack: sign_flip
+    strategy: fedadam
+    server-learning-rate: 0.1
+    model-attack-scale: 2.0
+
+  - name: gaussian_noise_fedadam
+    attack: gaussian_noise
+    strategy: fedadam
+    server-learning-rate: 0.1
+    noise-std: 5.0
+
+  - name: scaling_fedadam
+    attack: scaling
+    strategy: fedadam
+    server-learning-rate: 0.1
+    scaling-factor: 10.0
+
+  - name: random_update_fedadam
+    attack: random_update
+    strategy: fedadam
+    server-learning-rate: 0.1
+    random-update-scale: 5.0
+
+  # FedMedian: покоординатная медиана.
+
+  - name: clean_fedmedian
+    attack: none
+    malicious-fraction: 0.0
+    strategy: fedmedian
+
+  - name: sign_flip_fedmedian
+    attack: sign_flip
+    strategy: fedmedian
+    model-attack-scale: 2.0
+
+  - name: gaussian_noise_fedmedian
+    attack: gaussian_noise
+    strategy: fedmedian
+    noise-std: 5.0
+
+  - name: scaling_fedmedian
+    attack: scaling
+    strategy: fedmedian
+    scaling-factor: 10.0
+
+  - name: random_update_fedmedian
+    attack: random_update
+    strategy: fedmedian
+    random-update-scale: 5.0
+
+  # FedTrimmedAvg: beta=0.2; по 4 крайних значения с каждой стороны.
+
+  - name: clean_fedtrimmedavg
+    attack: none
+    malicious-fraction: 0.0
+    strategy: fedtrimmedavg
+
+  - name: sign_flip_fedtrimmedavg
+    attack: sign_flip
+    strategy: fedtrimmedavg
+    model-attack-scale: 2.0
+
+  - name: gaussian_noise_fedtrimmedavg
+    attack: gaussian_noise
+    strategy: fedtrimmedavg
+    noise-std: 5.0
+
+  - name: scaling_fedtrimmedavg
+    attack: scaling
+    strategy: fedtrimmedavg
+    scaling-factor: 10.0
+
+  - name: random_update_fedtrimmedavg
+    attack: random_update
+    strategy: fedtrimmedavg
+    random-update-scale: 5.0

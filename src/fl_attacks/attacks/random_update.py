@@ -7,7 +7,7 @@ from .base import ModelAttack, validate_positive
 
 
 class RandomUpdateAttack(ModelAttack):
-    """Полностью заменяет честное направление случайным обновлением."""
+    """Заменяет обновление случайным вектором заданной нормы."""
 
     def __init__(self, scale: float) -> None:
         self.scale = validate_positive(scale, "random-update-scale")
@@ -20,11 +20,6 @@ class RandomUpdateAttack(ModelAttack):
         random_norm = torch.linalg.vector_norm(random_delta.float())
         honest_norm = torch.linalg.vector_norm(delta.detach().float())
 
-        # При практически нулевом честном обновлении используем небольшой,
-        # но ненулевой эталон, чтобы атака не превращалась в no-op.
-        target_norm = self.scale * max(float(honest_norm.item()), 1e-12)
-
-        if float(random_norm.item()) <= 0.0:
-            return torch.zeros_like(delta)
-
-        return random_delta * (target_norm / float(random_norm.item()))
+        # Нижняя граница нормы обеспечивает устойчивость нулевых обновлений.
+        target_norm = self.scale * honest_norm.clamp_min(1e-12)
+        return random_delta * (target_norm / random_norm.clamp_min(1e-12))

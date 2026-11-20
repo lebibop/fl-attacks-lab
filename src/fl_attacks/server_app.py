@@ -2,9 +2,10 @@ from __future__ import annotations
 
 import csv
 import json
-from collections.abc import Mapping
-from dataclasses import dataclass
+from collections.abc import Mapping, Iterable
+from dataclasses import dataclass, field
 from pathlib import Path
+from time import perf_counter
 from typing import Any
 
 import numpy as np
@@ -14,6 +15,7 @@ from flwr.app import (
     ConfigRecord,
     Context,
     MetricRecord,
+    Message,
 )
 from flwr.serverapp import Grid, ServerApp
 from flwr.serverapp.strategy import (
@@ -39,8 +41,6 @@ NumericMetrics = dict[str, int | float]
 
 @dataclass(frozen=True)
 class ServerSettings:
-    """Основные параметры серверного эксперимента."""
-
     dataset_name: str
     attack: str
     seed: int
@@ -64,11 +64,116 @@ class ServerSettings:
 
 @dataclass
 class EvaluationState:
-    """Хранит результаты последней глобальной оценки."""
+    """Метрики и матрицы ошибок глобальной модели по раундам."""
 
     metrics: NumericMetrics
     confusion_matrix: np.ndarray | None = None
     classification_details: dict[str, Any] | None = None
+    all_confusion_matrices: dict[int, np.ndarray] = field(default_factory=dict)
+
+
+# Пустые значения означают неприменимость метрики к стадии.
+CLIENT_COLUMNS = (
+    "round", "stage", "client_id", "num_examples", "malicious",
+    "train_loss", "train_accuracy", "eval_loss", "eval_accuracy",
+    "eval_precision_macro", "eval_recall_macro", "eval_f1_macro",
+    "eval_precision_weighted", "eval_recall_weighted", "eval_f1_weighted",
+    "update_l2_before", "update_l2_after", "update_l2_ratio",
+    "update_cosine", "update_cosine_defined", "setup_seconds",
+    "training_seconds", "attack_seconds", "gpu_index",
+)
+
+
+class _AuditMixin:
+    """Сохраняет клиентские метрики без замены исходного агрегатора."""
+
+    def enable_audit(self, output_dir: Path) -> None:
+        self._audit_path = output_dir / "client_metrics.csv"
+        self._audit_round_started: dict[int, float] = {}
+        self._audit_round_stats: dict[int, dict[str, int | float]] = {}
+        with self._audit_path.open("w", encoding="utf-8", newline="") as file:
+            csv.writer(file).writerow(CLIENT_COLUMNS)
+
+    def configure_train(self, server_round, arrays, config, grid):
+        self._audit_round_started[server_round] = perf_counter()
+        return super().configure_train(server_round, arrays, config, grid)
+
+    def _capture(self, server_round: int, stage: str,
+                 replies: list[Message]) -> list[dict[str, int | float]]:
+        rows: list[dict[str, int | float | str]] = []
+        for reply in replies:
+            if reply.has_error() or not reply.has_content():
+                continue
+            content = reply.content
+            if "metrics" not in content or (stage == "train" and "arrays" not in content):
+                continue
+            metrics = content["metrics"]
+            if not isinstance(metrics, MetricRecord) or "client_id" not in metrics:
+                continue
+            row: dict[str, int | float | str] = {
+                "round": server_round,
+                "stage": stage,
+                "client_id": int(metrics["client_id"]),
+                "num_examples": int(metrics["num-examples"]),
+            }
+            for key in CLIENT_COLUMNS:
+                if key in row or key in ("round", "stage", "num_examples"):
+                    continue
+                if key in metrics:
+                    row[key] = metrics[key]
+            rows.append(row)
+
+        if rows:
+            rows.sort(key=lambda item: int(item["client_id"]))
+            with self._audit_path.open("a", encoding="utf-8", newline="") as file:
+                writer = csv.DictWriter(file, fieldnames=CLIENT_COLUMNS)
+                writer.writerows(rows)
+        return rows
+
+    def aggregate_train(self, server_round: int, replies: Iterable[Message]):
+        replies_list = list(replies)
+        # Метрики фиксируются после вызова исходной стратегии агрегации.
+        result = super().aggregate_train(server_round, replies_list)
+        rows = self._capture(server_round, "train", replies_list)
+        total = sum(int(r["num_examples"]) for r in rows)
+        malicious = [r for r in rows if int(r.get("malicious", 0)) == 1]
+        malicious_total = sum(int(r["num_examples"]) for r in malicious)
+        self._audit_round_stats[server_round] = {
+            "train_clients_completed": len(rows),
+            "eval_clients_completed": 0,
+            "malicious_clients_completed": len(malicious),
+            "malicious_sample_share": malicious_total / total if total else 0.0,
+        }
+        return result
+
+    def aggregate_evaluate(self, server_round: int, replies: Iterable[Message]):
+        replies_list = list(replies)
+        result = super().aggregate_evaluate(server_round, replies_list)
+        rows = self._capture(server_round, "evaluate", replies_list)
+        self._audit_round_stats.setdefault(server_round, {})[
+            "eval_clients_completed"
+        ] = len(rows)
+        return result
+
+
+class AuditedFedAvg(_AuditMixin, FedAvg):
+    pass
+
+
+class AuditedFedAvgM(_AuditMixin, FedAvgM):
+    pass
+
+
+class AuditedFedAdam(_AuditMixin, FedAdam):
+    pass
+
+
+class AuditedFedMedian(_AuditMixin, FedMedian):
+    pass
+
+
+class AuditedFedTrimmedAvg(_AuditMixin, FedTrimmedAvg):
+    pass
 
 
 def _device() -> torch.device:
@@ -77,7 +182,6 @@ def _device() -> torch.device:
 
 
 def _write_metrics_row(path: Path, row: NumericMetrics) -> None:
-    """Добавляет строку глобальных метрик в CSV."""
     path.parent.mkdir(parents=True, exist_ok=True)
     write_header = not path.exists()
 
@@ -126,7 +230,6 @@ def _save_classification_report(
     details: Mapping[str, Any],
     final_metrics: Mapping[str, int | float],
 ) -> None:
-    """Сохраняет итоговые общие и поклассовые метрики."""
     report = {
         "accuracy": float(final_metrics["clean_accuracy"]),
         "loss": float(final_metrics["clean_loss"]),
@@ -179,7 +282,6 @@ def _build_metrics_row(
     server_round: int,
     classification_metrics: Mapping[str, float],
 ) -> NumericMetrics:
-    """Метрики на общей чистой тестовой выборке после серверного раунда."""
     return {
         "round": int(server_round),
         "clean_loss": float(classification_metrics["loss"]),
@@ -216,6 +318,34 @@ def _metric_record(row: Mapping[str, int | float]) -> MetricRecord:
     )
 
 
+@torch.no_grad()
+def _global_update_l2(current: Mapping[str, torch.Tensor],
+                      previous: Mapping[str, torch.Tensor]) -> float:
+    """Вычисляет L2-норму изменения глобальных параметров модели."""
+    squared: torch.Tensor | None = None
+    for key, now in current.items():
+        if not torch.is_floating_point(now):
+            continue
+        old = previous[key].to(device=now.device, dtype=now.dtype)
+        delta = now.detach().to(torch.float64) - old.to(torch.float64)
+        part = delta.square().sum()
+        squared = part if squared is None else squared + part
+    return float(squared.sqrt().item()) if squared is not None else 0.0
+
+
+def _save_confusion_history(path: Path, matrices: dict[int, np.ndarray]) -> None:
+    """Атомарно сохраняет матрицы ошибок всех оценённых раундов."""
+    rounds = np.array(sorted(matrices), dtype=np.int64)
+    values = np.stack([matrices[int(r)] for r in rounds], axis=0)
+    temporary = path.with_name(path.name + ".tmp")
+    try:
+        with temporary.open("wb") as file:
+            np.savez_compressed(file, rounds=rounds, matrices=values)
+        temporary.replace(path)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
 def _make_global_evaluator(
     in_channels: int,
     num_classes: int,
@@ -223,13 +353,19 @@ def _make_global_evaluator(
     clean_test_loader: DataLoader,
     metrics_path: Path,
     state: EvaluationState,
+    strategy: _AuditMixin,
+    initial_state: Mapping[str, torch.Tensor],
 ):
-    """Создаёт функцию глобальной оценки после каждого раунда."""
+    """Оценивает глобальную модель и записывает метрики каждого раунда."""
+    previous_state = {name: tensor.detach().cpu().clone()
+                      for name, tensor in initial_state.items()}
+    history_path = metrics_path.parent / "confusion_matrices.npz"
 
     def global_evaluate(
         server_round: int,
         arrays: ArrayRecord,
     ) -> MetricRecord:
+        evaluation_started = perf_counter()
         model = _load_global_model(
             in_channels=in_channels,
             num_classes=num_classes,
@@ -253,6 +389,32 @@ def _make_global_evaluator(
             classification_metrics=classification_metrics,
         )
 
+        # Показатели аудита не участвуют в обновлении параметров.
+        current_state = model.state_dict()
+        row["global_update_l2"] = (
+            0.0 if server_round == 0
+            else _global_update_l2(current_state, previous_state)
+        )
+        for name, tensor in current_state.items():
+            previous_state[name] = tensor.detach().cpu().clone()
+
+        recall = np.asarray(classification_details["recall_per_class"], dtype=float)
+        row["min_class_recall"] = float(recall.min())
+        row["class_recall_std"] = float(recall.std(ddof=0))
+
+        stats = strategy._audit_round_stats.get(server_round, {})
+        for key in ("train_clients_completed", "eval_clients_completed",
+                    "malicious_clients_completed"):
+            row[key] = int(stats.get(key, 0))
+        row["malicious_sample_share"] = float(stats.get("malicious_sample_share", 0.0))
+
+        state.all_confusion_matrices[server_round] = confusion_matrix.copy()
+        _save_confusion_history(history_path, state.all_confusion_matrices)
+
+        row["global_eval_seconds"] = perf_counter() - evaluation_started
+        started = strategy._audit_round_started.get(server_round)
+        row["round_seconds"] = (perf_counter() - started) if started is not None else 0.0
+
         state.metrics.clear()
         state.metrics.update(row)
         state.confusion_matrix = confusion_matrix.copy()
@@ -260,6 +422,8 @@ def _make_global_evaluator(
 
         _write_metrics_row(metrics_path, row)
         print("SERVER_METRICS " + json.dumps(row, ensure_ascii=False))
+        print(f"GLOBAL_EVAL_SECONDS round={server_round} "
+              f"seconds={row['global_eval_seconds']:.3f}")
         return _metric_record(row)
 
     return global_evaluate
@@ -268,8 +432,9 @@ def _make_global_evaluator(
 def _create_strategy(
     config: Config,
     num_clients: int,
+    output_dir: Path,
 ) -> Strategy:
-    """Создаёт выбранную стратегию, сохраняя исходный API Flower 1.32.1."""
+    """Создаёт стратегию агрегации с учётом аудита клиентов."""
     strategy_name = str(config.get("strategy", "fedavg")).lower()
     minimum_nodes = min(2, num_clients)
 
@@ -283,17 +448,17 @@ def _create_strategy(
     }
 
     if strategy_name == "fedavg":
-        return FedAvg(**common_kwargs)
+        strategy = AuditedFedAvg(**common_kwargs)
 
-    if strategy_name == "fedavgm":
-        return FedAvgM(
+    elif strategy_name == "fedavgm":
+        strategy = AuditedFedAvgM(
             **common_kwargs,
             server_learning_rate=float(config["server-learning-rate"]),
             server_momentum=float(config["server-momentum"]),
         )
 
-    if strategy_name == "fedadam":
-        return FedAdam(
+    elif strategy_name == "fedadam":
+        strategy = AuditedFedAdam(
             **common_kwargs,
             eta=float(config["server-learning-rate"]),
             eta_l=float(config["fedopt-client-learning-rate"]),
@@ -302,19 +467,22 @@ def _create_strategy(
             tau=float(config["fedopt-tau"]),
         )
 
-    if strategy_name == "fedmedian":
-        return FedMedian(**common_kwargs)
+    elif strategy_name == "fedmedian":
+        strategy = AuditedFedMedian(**common_kwargs)
 
-    if strategy_name == "fedtrimmedavg":
+    elif strategy_name == "fedtrimmedavg":
         trimmed_beta = float(config["trimmed-beta"])
         if not 0.0 <= trimmed_beta < 0.5:
             raise ValueError("trimmed-beta must be in range [0.0, 0.5)")
-        return FedTrimmedAvg(**common_kwargs, beta=trimmed_beta)
+        strategy = AuditedFedTrimmedAvg(**common_kwargs, beta=trimmed_beta)
+    else:
+        supported = "fedavg, fedavgm, fedadam, fedmedian, fedtrimmedavg"
+        raise ValueError(
+            f"Unsupported strategy: {strategy_name}. Supported strategies: {supported}"
+        )
 
-    supported = "fedavg, fedavgm, fedadam, fedmedian, fedtrimmedavg"
-    raise ValueError(
-        f"Unsupported strategy: {strategy_name}. Supported strategies: {supported}"
-    )
+    strategy.enable_audit(output_dir)
+    return strategy
 
 
 def _save_final_model(
@@ -381,7 +549,7 @@ def main(
     grid: Grid,
     context: Context,
 ) -> None:
-    """Запускает серверную часть федеративного эксперимента."""
+    """Выполняет серверную часть федеративного эксперимента."""
     config = context.run_config
     settings = ServerSettings.from_config(config)
 
@@ -404,16 +572,6 @@ def main(
         device=device,
     )
 
-    evaluation_state = EvaluationState(metrics={})
-    global_evaluate = _make_global_evaluator(
-        in_channels=metadata.in_channels,
-        num_classes=metadata.num_classes,
-        device=device,
-        clean_test_loader=clean_test_loader,
-        metrics_path=metrics_path,
-        state=evaluation_state,
-    )
-
     initial_model = create_model(
         in_channels=metadata.in_channels,
         num_classes=metadata.num_classes,
@@ -423,6 +581,19 @@ def main(
     strategy = _create_strategy(
         config=config,
         num_clients=settings.num_clients,
+        output_dir=settings.output_dir,
+    )
+
+    evaluation_state = EvaluationState(metrics={})
+    global_evaluate = _make_global_evaluator(
+        in_channels=metadata.in_channels,
+        num_classes=metadata.num_classes,
+        device=device,
+        clean_test_loader=clean_test_loader,
+        metrics_path=metrics_path,
+        state=evaluation_state,
+        strategy=strategy,
+        initial_state=initial_model.state_dict(),
     )
 
     result = strategy.start(

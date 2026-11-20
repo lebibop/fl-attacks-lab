@@ -29,7 +29,7 @@ def create_attack(
     attack: str,
     config: Mapping[str, Any],
 ) -> ModelAttack | None:
-    """Создаёт объект атаки по имени из конфигурации эксперимента."""
+    """Создаёт атаку по имени и параметрам конфигурации."""
     normalized = attack.lower()
 
     if normalized == Attacks.NONE:

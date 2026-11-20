@@ -21,44 +21,38 @@ import yaml
 
 ROOT = Path(__file__).resolve().parent
 
-# Добавляет корень проекта в путь импорта независимо от рабочей директории.
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from src.fl_attacks.data import download_dataset  # noqa: E402
+from fl_attacks.data import download_dataset, prepare_client_partitions  # noqa: E402
 
 Experiment = dict[str, Any]
 Process = subprocess.Popen[Any]
 
-# Локальные файлы конфигурации и журналов Flower.
 FLOWER_HOME = ROOT / ".flower-local"
 FLOWER_LOG_DIR = FLOWER_HOME / "logs"
 
-# Порты локальных компонентов Flower.
 SUPERLINK_FLEET_PORT = 9092
 SUPERLINK_CONTROL_PORT = 9093
 SUPERNODE_FIRST_PORT = 9094
 
-# Параметры ожидания и завершения процессов.
 PORT_CHECK_INTERVAL_SECONDS = 0.2
 SUPERNODE_REGISTRATION_DELAY_SECONDS = 1.0
 PROCESS_STOP_TIMEOUT_SECONDS = 8
 PROCESS_KILL_TIMEOUT_SECONDS = 3
 
-# Параметры старого Ray Runtime, которые не передаются в --run-config.
 RUNTIME_ONLY_KEYS = {"client-cpus", "client-gpus"}
 
 
 @dataclass
 class FederationRuntime:
-    """Хранит процессы локальной федерации и связанные с ними журналы."""
+    """Управляет процессами и журналами локальной федерации."""
 
     processes: list[Process] = field(default_factory=list)
     log_files: list[TextIO] = field(default_factory=list)
     log_paths: list[Path] = field(default_factory=list)
 
     def stop(self) -> None:
-        """Останавливает процессы федерации и закрывает файлы журналов."""
         for process in reversed(self.processes):
             stop_process(process)
 
@@ -67,15 +61,13 @@ class FederationRuntime:
                 log_file.close()
 
     def print_log_tails(self) -> None:
-        """Выводит последние строки журналов всех процессов."""
         for path in self.log_paths:
             print_log_tail(path)
 
 
 def parse_args() -> argparse.Namespace:
-    """Читает аргументы командной строки."""
     parser = argparse.ArgumentParser(
-        description="Run one or all Flower federated-learning attack experiments"
+        description="Запуск одного, нескольких или всех экспериментов Flower из YAML"
     )
     parser.add_argument(
         "--config",
@@ -84,9 +76,17 @@ def parse_args() -> argparse.Namespace:
         help="Path to YAML experiment configuration",
     )
     parser.add_argument(
-        "--experiment",
+        "--experiment", "--experiments",
         default="all",
-        help="Experiment name or 'all'",
+        dest="experiment",
+        metavar="NAMES",
+        help=("Имя, несколько имён через запятую (например, "
+              "'clean_reference,scaling_m01') или 'all'"),
+    )
+    parser.add_argument(
+        "--list-experiments",
+        action="store_true",
+        help="Показать имена экспериментов из выбранного YAML и выйти",
     )
     parser.add_argument(
         "--no-stream",
@@ -97,7 +97,6 @@ def parse_args() -> argparse.Namespace:
 
 
 def load_experiments(config_path: Path) -> list[Experiment]:
-    """Загружает эксперименты и объединяет их с параметрами defaults."""
     raw = yaml.safe_load(config_path.read_text(encoding="utf-8"))
 
     if not isinstance(raw, dict):
@@ -135,24 +134,46 @@ def select_experiments(
     experiments: list[Experiment],
     requested_name: str,
 ) -> list[Experiment]:
-    """Возвращает все эксперименты или один эксперимент по имени."""
-    if requested_name == "all":
+    """Выбирает эксперименты в заданном порядке без повторов.
+
+    Значение all выбирает весь YAML; неизвестные имена отклоняются.
+    """
+    names = [name.strip() for name in requested_name.split(",")]
+    if not requested_name.strip() or any(not name for name in names):
+        raise SystemExit(
+            "Пустое имя эксперимента в --experiment. "
+            "Пример: --experiment 'clean_reference,scaling_m01'"
+        )
+
+    experiments_by_name: dict[str, Experiment] = {}
+    for experiment in experiments:
+        name = str(experiment["name"])
+        if name in experiments_by_name:
+            raise ValueError(
+                f"В YAML повторяется имя эксперимента: {name}. "
+                "Имена должны быть уникальными."
+            )
+        experiments_by_name[name] = experiment
+
+    if names == ["all"]:
         return experiments
+    if "all" in names:
+        raise SystemExit(
+            "'all' нельзя объединять с именами других экспериментов. "
+            "Используй либо --experiment all, либо список имён."
+        )
 
-    selected = [
-        experiment
-        for experiment in experiments
-        if str(experiment["name"]) == requested_name
-    ]
-
-    if not selected:
-        raise SystemExit(f"Эксперимент не найден: {requested_name}")
-
-    return selected
+    unknown = [name for name in dict.fromkeys(names) if name not in experiments_by_name]
+    if unknown:
+        available = ", ".join(experiments_by_name)
+        raise SystemExit(
+            f"Неизвестные эксперименты: {', '.join(unknown)}.\n"
+            f"Доступны в выбранном YAML: {available}"
+        )
+    return [experiments_by_name[name] for name in dict.fromkeys(names)]
 
 
 def format_value(value: Any) -> str:
-    """Преобразует значение Python в формат Flower --run-config."""
     if isinstance(value, bool):
         return "true" if value else "false"
 
@@ -174,7 +195,6 @@ def build_run_config(
     resolved: Experiment,
     data_root: Path,
 ) -> str:
-    """Формирует строку параметров для Flower --run-config."""
     items: list[str] = []
 
     for key, original_value in resolved.items():
@@ -188,7 +208,6 @@ def build_run_config(
 
 
 def read_metric_rows(metrics_path: Path) -> list[dict[str, str]]:
-    """Читает строки файла с метриками."""
     with metrics_path.open(encoding="utf-8", newline="") as file:
         return list(csv.DictReader(file))
 
@@ -197,7 +216,6 @@ def metric_values(
     rows: list[dict[str, str]],
     column_name: str,
 ) -> list[float]:
-    """Извлекает числовые значения указанной метрики."""
     return [float(row.get(column_name, 0.0) or 0.0) for row in rows]
 
 
@@ -208,7 +226,6 @@ def configure_metric_axis(
     ylabel: str,
     unit_interval: bool = False,
 ) -> None:
-    """Настраивает оси графика метрик."""
     axis.set_title(title)
     axis.set_xlabel("Server round")
     axis.set_ylabel(ylabel)
@@ -224,7 +241,6 @@ def plot_metric_dashboard(
     output_dir: Path,
     rows: list[dict[str, str]],
 ) -> None:
-    """Строит сводный график метрик по серверным раундам."""
     rounds = [int(row["round"]) for row in rows]
 
     clean_loss = metric_values(rows, "clean_loss")
@@ -335,7 +351,6 @@ def plot_final_metrics(
     recall: float,
     f1: float,
 ) -> None:
-    """Строит столбчатую диаграмму итоговых метрик."""
     labels = ["Accuracy", "Precision", "Recall", "F1"]
     values = [accuracy, precision, recall, f1]
     bars = axis.bar(labels, values)
@@ -361,7 +376,6 @@ def read_confusion_matrix(
     list[str],
     np.ndarray[Any, np.dtype[np.int64]],
 ]:
-    """Читает названия классов и confusion matrix из CSV."""
     with confusion_path.open(
         encoding="utf-8",
         newline="",
@@ -383,7 +397,6 @@ def read_confusion_matrix(
 def normalize_confusion_matrix(
     matrix: np.ndarray[Any, np.dtype[np.int64]],
 ) -> np.ndarray[Any, np.dtype[np.float64]]:
-    """Нормализует строки confusion matrix."""
     row_sums = matrix.sum(axis=1, keepdims=True)
 
     return np.divide(
@@ -398,7 +411,6 @@ def configure_confusion_axis(
     axis: Any,
     class_names: list[str],
 ) -> None:
-    """Настраивает подписи осей confusion matrix."""
     positions = range(len(class_names))
 
     axis.set_xticks(positions)
@@ -420,7 +432,6 @@ def annotate_matrix(
     formatter: str,
     threshold: float,
 ) -> None:
-    """Добавляет числовые значения в ячейки матрицы."""
     for row_index in range(matrix.shape[0]):
         for column_index in range(matrix.shape[1]):
             value = matrix[row_index, column_index]
@@ -440,7 +451,6 @@ def plot_confusion_matrices(
     output_dir: Path,
     confusion_path: Path,
 ) -> None:
-    """Строит исходную и нормализованную confusion matrix."""
     class_names, matrix = read_confusion_matrix(confusion_path)
     normalized_matrix = normalize_confusion_matrix(matrix)
 
@@ -517,7 +527,6 @@ def plot_confusion_matrices(
 
 
 def plot_metrics(output_dir: Path) -> None:
-    """Создаёт графики метрик и confusion matrix эксперимента."""
     metrics_path = output_dir / "metrics.csv"
 
     if not metrics_path.exists():
@@ -535,7 +544,6 @@ def plot_metrics(output_dir: Path) -> None:
     if not confusion_path.exists():
         return
 
-    # Пустой файл матрицы не прерывает завершённый эксперимент.
     with confusion_path.open(
         encoding="utf-8",
         newline="",
@@ -550,7 +558,6 @@ def plot_metrics(output_dir: Path) -> None:
 
 
 def find_executable(command_name: str) -> str:
-    """Возвращает путь к исполняемой команде."""
     command_path = shutil.which(command_name)
 
     if command_path is None:
@@ -563,7 +570,7 @@ def find_executable(command_name: str) -> str:
 
 
 def configure_flower() -> dict[str, str]:
-    """Создаёт локальную конфигурацию Flower и возвращает окружение."""
+    """Подготавливает окружение и локальные настройки Flower."""
     FLOWER_HOME.mkdir(
         parents=True,
         exist_ok=True,
@@ -586,12 +593,17 @@ def configure_flower() -> dict[str, str]:
 
     env = os.environ.copy()
     env["FLWR_HOME"] = str(FLOWER_HOME)
-
+    threads = env.get("FL_CLIENT_TORCH_THREADS", "1")
+    env["OMP_NUM_THREADS"] = threads
+    env["MKL_NUM_THREADS"] = threads
+    env["OPENBLAS_NUM_THREADS"] = threads
+    env.setdefault("FL_MAX_CLIENTS_PER_GPU", "2")
+    env.setdefault("FL_MAX_CLIENTS_ON_CPU", "2")
+    env.setdefault("FL_GPU_LOCK_DIR", str(FLOWER_HOME / "gpu-locks"))
     return env
 
 
 def port_is_open(port: int) -> bool:
-    """Проверяет, открыт ли локальный TCP-порт."""
     with socket.socket(
         socket.AF_INET,
         socket.SOCK_STREAM,
@@ -601,7 +613,6 @@ def port_is_open(port: int) -> bool:
 
 
 def required_ports(num_clients: int) -> list[int]:
-    """Возвращает порты, необходимые для локальной федерации."""
     supernode_ports = range(
         SUPERNODE_FIRST_PORT,
         SUPERNODE_FIRST_PORT + num_clients,
@@ -615,7 +626,6 @@ def required_ports(num_clients: int) -> list[int]:
 
 
 def ensure_ports_are_free(num_clients: int) -> None:
-    """Проверяет доступность всех необходимых портов."""
     busy_ports = [
         port for port in required_ports(num_clients) if port_is_open(port)
     ]
@@ -638,7 +648,6 @@ def wait_for_port(
     process_name: str,
     timeout: float = 30.0,
 ) -> None:
-    """Ожидает открытия порта запущенным процессом."""
     deadline = time.monotonic() + timeout
 
     while time.monotonic() < deadline:
@@ -661,7 +670,6 @@ def start_logged_process(
     log_path: Path,
     env: dict[str, str],
 ) -> tuple[Process, TextIO]:
-    """Запускает процесс и перенаправляет его вывод в журнал."""
     log_file = log_path.open(
         "w",
         encoding="utf-8",
@@ -685,7 +693,7 @@ def start_logged_process(
 
 
 def stop_process(process: Process) -> None:
-    """Корректно завершает процесс и его дочерние процессы."""
+    """Завершает группу процессов Flower вместе с дочерними процессами."""
     if process.poll() is not None:
         return
 
@@ -707,7 +715,6 @@ def print_log_tail(
     path: Path,
     lines: int = 40,
 ) -> None:
-    """Выводит последние строки указанного журнала."""
     if not path.exists():
         return
 
@@ -726,7 +733,6 @@ def register_process(
     log_path: Path,
     env: dict[str, str],
 ) -> Process:
-    """Запускает процесс и регистрирует его в состоянии федерации."""
     process, log_file = start_logged_process(
         command,
         log_path,
@@ -743,7 +749,6 @@ def register_process(
 def build_superlink_command(
     executable: str,
 ) -> list[str]:
-    """Формирует команду запуска Flower SuperLink."""
     return [
         executable,
         "--insecure",
@@ -762,7 +767,6 @@ def build_supernode_command(
     num_clients: int,
     client_port: int,
 ) -> list[str]:
-    """Формирует команду запуска Flower SuperNode клиента."""
     return [
         executable,
         "--insecure",
@@ -775,16 +779,42 @@ def build_supernode_command(
     ]
 
 
+def visible_gpu_ids(env: dict[str, str]) -> list[str]:
+    """Учитывает CUDA_VISIBLE_DEVICES при назначении GPU клиентам."""
+    import torch
+
+    if not torch.cuda.is_available():
+        return []
+    declared = env.get("CUDA_VISIBLE_DEVICES")
+    if declared is not None:
+        candidates = [part.strip() for part in declared.split(",") if part.strip()]
+        if candidates == ["-1"] or not candidates:
+            return []
+        visible_count = torch.cuda.device_count()
+        if len(candidates) != visible_count:
+            raise RuntimeError(
+                "CUDA_VISIBLE_DEVICES не совпадает с числом доступных CUDA-устройств: "
+                f"{declared!r} / count={visible_count}"
+            )
+        return candidates
+    return [str(index) for index in range(torch.cuda.device_count())]
+
+
 def start_federation(
     num_clients: int,
     env: dict[str, str],
 ) -> FederationRuntime:
-    """Запускает один SuperLink и по одному SuperNode на клиента."""
+    """Запускает SuperLink и по одному SuperNode на клиента."""
     ensure_ports_are_free(num_clients)
 
     superlink_executable = find_executable("flower-superlink")
     supernode_executable = find_executable("flower-supernode")
     runtime = FederationRuntime()
+    gpu_ids = visible_gpu_ids(env)
+    if gpu_ids:
+        print(f"Flower: видимые GPU = {gpu_ids}, закрепляем клиентов за GPU", flush=True)
+    else:
+        print("Flower: CUDA недоступна, используется CPU", flush=True)
 
     try:
         superlink = register_process(
@@ -807,6 +837,15 @@ def start_federation(
 
         for client_id in range(num_clients):
             client_port = SUPERNODE_FIRST_PORT + client_id
+            # Каждый SuperNode видит только назначенную ему GPU.
+            node_env = env.copy()
+            if gpu_ids:
+                slot_id = client_id % len(gpu_ids)
+                node_env["CUDA_VISIBLE_DEVICES"] = gpu_ids[slot_id]
+                node_env["FL_GPU_SLOT_ID"] = str(slot_id)
+            else:
+                node_env["CUDA_VISIBLE_DEVICES"] = "-1"
+                node_env.pop("FL_GPU_SLOT_ID", None)
 
             supernode = register_process(
                 runtime,
@@ -817,7 +856,7 @@ def start_federation(
                     client_port=client_port,
                 ),
                 (FLOWER_LOG_DIR / f"supernode-{client_id}.log"),
-                env,
+                node_env,
             )
 
             wait_for_port(
@@ -826,7 +865,6 @@ def start_federation(
                 f"Flower SuperNode {client_id}",
             )
 
-        # Даёт SuperNode время зарегистрироваться в SuperLink.
         time.sleep(SUPERNODE_REGISTRATION_DELAY_SECONDS)
 
         return runtime
@@ -839,7 +877,6 @@ def start_federation(
 def create_output_directory(
     experiment_name: str,
 ) -> Path:
-    """Создаёт каталог результатов с временной меткой."""
     timestamp = datetime.now().strftime("%Y-%m-%d__%H-%M-%S")
     output_dir = ROOT / "outputs" / f"{timestamp}__{experiment_name}"
     output_dir.mkdir(
@@ -854,7 +891,6 @@ def save_resolved_config(
     output_dir: Path,
     resolved: Experiment,
 ) -> None:
-    """Сохраняет итоговую конфигурацию эксперимента."""
     (output_dir / "config.yaml").write_text(
         yaml.safe_dump(
             resolved,
@@ -869,7 +905,6 @@ def build_flower_run_command(
     run_config: str,
     stream: bool,
 ) -> list[str]:
-    """Формирует команду запуска Flower-эксперимента."""
     command = [
         find_executable("flwr"),
         "run",
@@ -879,9 +914,8 @@ def build_flower_run_command(
         run_config,
     ]
 
-    if stream:
-        command.append("--stream")
-
+    # --stream удерживает CLI до окончания серверного эксперимента.
+    command.append("--stream")
     return command
 
 
@@ -889,7 +923,7 @@ def run_experiment(
     experiment: Experiment,
     stream: bool,
 ) -> None:
-    """Запускает один эксперимент и сохраняет его результаты."""
+    """Подготавливает данные, запускает федерацию и сохраняет результаты."""
     name = str(experiment["name"])
     output_dir = create_output_directory(name)
 
@@ -904,8 +938,21 @@ def run_experiment(
     dataset = str(resolved["dataset"])
     data_root = ROOT / str(resolved["data-root"])
 
+    preparation_started = time.perf_counter()
     print(f"\n=== {name}: " f"downloading/checking {dataset} ===")
     download_dataset(dataset, data_root)
+    indices_path = prepare_client_partitions(
+        dataset_name=dataset,
+        data_root=data_root,
+        num_partitions=int(resolved["num-clients"]),
+        partition=str(resolved["partition"]),
+        dirichlet_alpha=float(resolved["dirichlet-alpha"]),
+        val_fraction=float(resolved["val-fraction"]),
+        seed=int(resolved["seed"]),
+    )
+    preparation_seconds = time.perf_counter() - preparation_started
+    print(f"Prepared cached partitions: {indices_path}")
+    print(f"Data preparation: {preparation_seconds:.2f}s")
 
     run_config = build_run_config(
         resolved,
@@ -926,15 +973,15 @@ def run_experiment(
         )
 
         print(f"=== Running {name} ===")
-        subprocess.run(
-            build_flower_run_command(
-                run_config,
-                stream,
-            ),
-            cwd=ROOT,
-            env=env,
-            check=True,
-        )
+        flower_started = time.perf_counter()
+        flower_command = build_flower_run_command(run_config, stream)
+        if stream:
+            subprocess.run(flower_command, cwd=ROOT, env=env, check=True)
+        else:
+            with (output_dir / "flower.log").open("w", encoding="utf-8") as log:
+                subprocess.run(flower_command, cwd=ROOT, env=env,
+                               stdout=log, stderr=subprocess.STDOUT, check=True)
+        flower_seconds = time.perf_counter() - flower_started
     except Exception:
         if runtime is not None:
             runtime.print_log_tails()
@@ -944,26 +991,47 @@ def run_experiment(
         if runtime is not None:
             runtime.stop()
 
+    plot_started = time.perf_counter()
     plot_metrics(output_dir)
-
-    print(f"=== Finished. Results: " f"{output_dir} ===")
+    profile = {
+        "data_preparation_seconds": round(preparation_seconds, 3),
+        "flower_run_seconds": round(flower_seconds, 3),
+        "plots_seconds": round(time.perf_counter() - plot_started, 3),
+        "gpu_visibility": env.get("CUDA_VISIBLE_DEVICES", "auto"),
+        "client_torch_threads": env.get("OMP_NUM_THREADS"),
+        "max_clients_per_gpu": env.get("FL_MAX_CLIENTS_PER_GPU"),
+        "num_clients": num_clients,
+    }
+    (output_dir / "runtime_profile.json").write_text(
+        json.dumps(profile, ensure_ascii=False, indent=2), encoding="utf-8")
+    print(f"PERFORMANCE: {json.dumps(profile, ensure_ascii=False)}")
+    print(f"=== Finished. Results: {output_dir} ===")
 
 
 def main() -> None:
-    """Запускает выбранные эксперименты из YAML-конфигурации."""
+    """Последовательно выполняет выбранные эксперименты из YAML."""
     args = parse_args()
 
     experiments = load_experiments(args.config)
-    selected = select_experiments(
-        experiments,
-        args.experiment,
-    )
+    if args.list_experiments:
+        print(f"Эксперименты из {args.config}:")
+        for experiment in experiments:
+            print(f"  {experiment['name']}  (attack={experiment.get('attack', 'none')})")
+        return
 
+    selected = select_experiments(experiments, args.experiment)
+    names = ", ".join(str(item["name"]) for item in selected)
+    print(f"Выбрано экспериментов: {len(selected)}. Порядок запуска: {names}", flush=True)
+
+    from fl_attacks.compare_results import create_comparison
     for experiment in selected:
         run_experiment(
             experiment,
             stream=not args.no_stream,
         )
+        # Сводка сохраняется после каждого завершённого эксперимента.
+        summary = create_comparison(ROOT / "outputs")
+        print(f"Сводное сравнение всех готовых запусков: {summary}")
 
 
 if __name__ == "__main__":

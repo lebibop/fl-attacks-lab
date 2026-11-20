@@ -15,7 +15,7 @@ def malicious_client_ids(
     fraction: float,
     seed: int,
 ) -> set[int]:
-    """Выбирает фиксированный воспроизводимый набор вредоносных клиентов."""
+    """Детерминированно выбирает атакующих клиентов по доле и seed."""
     if num_clients <= 0:
         raise ValueError("num_clients must be greater than zero")
 
@@ -37,7 +37,7 @@ def attack_is_active(
     attack_end_round: int,
     seed: int,
 ) -> bool:
-    """Проверяет, активна ли атака выбранного клиента в данном раунде."""
+    """Учитывает принадлежность к атакующим и допустимые раунды."""
     if server_round < 1:
         raise ValueError("server_round must be greater than zero")
     if attack_start_round < 1:

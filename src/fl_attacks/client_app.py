@@ -2,6 +2,11 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass
+from time import perf_counter, sleep
+from contextlib import contextmanager
+from pathlib import Path
+import fcntl
+import os
 from typing import Any
 
 import torch
@@ -42,20 +47,61 @@ Config = Mapping[str, Any]
 
 @dataclass(frozen=True)
 class ClientIdentity:
-    """Идентификатор клиента и общее количество клиентов."""
-
     client_id: int
     num_clients: int
 
 
-def _device() -> torch.device:
-    """Возвращает доступное устройство для вычислений."""
-    device_name = "cuda:0" if torch.cuda.is_available() else "cpu"
-    return torch.device(device_name)
+def _device(client_id: int) -> torch.device:
+    """Учитывает закрепление отдельной видимой GPU за SuperNode."""
+    if not torch.cuda.is_available():
+        return torch.device("cpu")
+    if os.environ.get("FL_GPU_SLOT_ID") is not None:
+        return torch.device("cuda:0")
+    return torch.device(f"cuda:{client_id % torch.cuda.device_count()}")
+
+
+@contextmanager
+def _gpu_slot(client_id: int):
+    """Ограничивает параллелизм задач GPU и CPU файловыми блокировками.
+
+    FL_GPU_SLOT_ID задаёт исходный идентификатор GPU при изоляции CUDA.
+    """
+    if torch.cuda.is_available():
+        gpu_id = os.environ.get("FL_GPU_SLOT_ID")
+        if gpu_id is None:
+            gpu_id = str(client_id % torch.cuda.device_count())
+        group = f"gpu{gpu_id}"
+        capacity = int(os.environ.get("FL_MAX_CLIENTS_PER_GPU", "2"))
+    else:
+        group = "cpu"
+        capacity = int(os.environ.get("FL_MAX_CLIENTS_ON_CPU", "2"))
+
+    if capacity < 0:
+        raise ValueError(f"Число одновременных задач {group} должно быть >= 0")
+    if capacity == 0:
+        yield
+        return
+
+    root = Path(os.environ.get("FL_GPU_LOCK_DIR", "/tmp/fl_attacks_gpu_slots"))
+    root.mkdir(parents=True, exist_ok=True)
+    while True:
+        for slot in range(capacity):
+            handle = (root / f"{group}_slot{slot}.lock").open("a+")
+            try:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                handle.close()
+                continue
+            try:
+                yield
+            finally:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+                handle.close()
+            return
+        sleep(0.05)
 
 
 def _client_identity(context: Context) -> ClientIdentity:
-    """Извлекает параметры клиента из конфигурации Flower."""
     return ClientIdentity(
         client_id=int(context.node_config["partition-id"]),
         num_clients=int(context.node_config["num-partitions"]),
@@ -63,7 +109,6 @@ def _client_identity(context: Context) -> ClientIdentity:
 
 
 def _validated_attack(config: Config) -> str:
-    """Нормализует и проверяет название атаки."""
     attack = str(config["attack"]).lower()
 
     if attack not in SUPPORTED_ATTACKS:
@@ -80,7 +125,6 @@ def _round_seed(
     client_id: int,
     server_round: int,
 ) -> int:
-    """Формирует воспроизводимый seed клиента для текущего раунда."""
     return base_seed + client_id + 1000 * server_round
 
 
@@ -89,7 +133,6 @@ def _load_model(
     in_channels: int,
     num_classes: int,
 ) -> nn.Module:
-    """Создаёт модель и загружает параметры, полученные от сервера."""
     model = create_model(
         in_channels=in_channels,
         num_classes=num_classes,
@@ -110,7 +153,6 @@ def _load_local_datasets(
     dataset_name: str,
     seed: int,
 ) -> tuple[IndexedSubset, IndexedSubset]:
-    """Загружает локальные обучающие и валидационные данные клиента."""
     return load_client_datasets(
         dataset_name=dataset_name,
         data_root=str(config["data-root"]),
@@ -130,7 +172,6 @@ def _attack_active(
     server_round: int,
     seed: int,
 ) -> bool:
-    """Проверяет, должен ли клиент атаковать в текущем раунде."""
     if attack == Attacks.NONE:
         return False
 
@@ -150,7 +191,6 @@ def _reply(
     metrics: MetricRecord,
     model: nn.Module | None = None,
 ) -> Message:
-    """Создаёт ответ Flower с метриками и параметрами модели."""
     records: dict[str, Any] = {
         "metrics": metrics,
     }
@@ -165,11 +205,13 @@ def _reply(
 
 
 @app.train()
-def train(
-    msg: Message,
-    context: Context,
-) -> Message:
-    """Обучает локальную модель и при необходимости атакует её обновление."""
+def train(msg: Message, context: Context) -> Message:
+    """Обучает локальную модель с ограничением параллелизма."""
+    with _gpu_slot(_client_identity(context).client_id):
+        return _train_impl(msg, context)
+
+
+def _train_impl(msg: Message, context: Context) -> Message:
     config = context.run_config
     dataset_name = str(config["dataset"])
     attack = _validated_attack(config)
@@ -183,8 +225,9 @@ def train(
         server_round=server_round,
     )
 
+    started_at = perf_counter()
     seed_everything(round_seed)
-    device = _device()
+    device = _device(identity.client_id)
 
     train_dataset, _ = _load_local_datasets(
         config=config,
@@ -200,13 +243,13 @@ def train(
         num_classes=metadata.num_classes,
     )
 
-    # Эта копия — точка отсчёта Δw = w_local - w_global.
+    model.to(device)
+    data_seconds = perf_counter() - started_at
+
     global_state = {
         name: tensor.detach().clone()
         for name, tensor in model.state_dict().items()
     }
-
-    model.to(device)
 
     train_loader = make_loader(
         dataset=train_dataset,
@@ -216,6 +259,7 @@ def train(
         device=device,
     )
 
+    training_started = perf_counter()
     train_loss, train_accuracy = train_model(
         model=model,
         loader=train_loader,
@@ -226,6 +270,8 @@ def train(
         device=device,
     )
 
+    train_seconds = perf_counter() - training_started
+    attack_started = perf_counter()
     active = _attack_active(
         config=config,
         attack=attack,
@@ -241,14 +287,22 @@ def train(
         config=config,
     )
 
+    attack_seconds = perf_counter() - attack_started
     metrics = MetricRecord(
         {
+            "setup_seconds": float(data_seconds),
+            "training_seconds": float(train_seconds),
+            "attack_seconds": float(attack_seconds),
+            "gpu_index": int(device.index if device.type == "cuda" else -1),
             "train_loss": float(train_loss),
             "train_accuracy": float(train_accuracy),
+            "client_id": int(identity.client_id),
             "malicious": int(active),
             "update_l2_before": float(diagnostics.update_l2_before),
             "update_l2_after": float(diagnostics.update_l2_after),
             "update_l2_ratio": float(diagnostics.update_l2_ratio),
+            "update_cosine": float(diagnostics.update_cosine),
+            "update_cosine_defined": int(diagnostics.update_cosine_defined),
             "num-examples": len(train_dataset),
         }
     )
@@ -261,16 +315,18 @@ def train(
 
 
 @app.evaluate()
-def evaluate(
-    msg: Message,
-    context: Context,
-) -> Message:
-    """Оценивает глобальную модель на локальной валидационной выборке."""
+def evaluate(msg: Message, context: Context) -> Message:
+    """Оценивает модель на локальной валидационной выборке."""
+    with _gpu_slot(_client_identity(context).client_id):
+        return _evaluate_impl(msg, context)
+
+
+def _evaluate_impl(msg: Message, context: Context) -> Message:
     config = context.run_config
     dataset_name = str(config["dataset"])
     identity = _client_identity(context)
     seed = int(config["seed"])
-    device = _device()
+    device = _device(identity.client_id)
 
     _, val_dataset = _load_local_datasets(
         config=config,
@@ -304,6 +360,7 @@ def evaluate(
 
     metrics = MetricRecord(
         {
+            "client_id": int(identity.client_id),
             "eval_loss": float(classification_metrics["loss"]),
             "eval_accuracy": float(classification_metrics["accuracy"]),
             "eval_precision_macro": float(
@@ -333,7 +390,6 @@ def evaluate(
 
 
 def _server_round(msg: Message) -> int:
-    """Безопасно извлекает номер серверного раунда."""
     config_record = msg.content["config"]
 
     if not isinstance(config_record, ConfigRecord):

@@ -12,10 +12,11 @@ from torch.utils.data import DataLoader
 
 @dataclass
 class _RunningMetrics:
-    """Накапливает loss, число верных ответов и количество объектов."""
+    """Накапливает loss и accuracy на устройстве до завершения задачи."""
 
-    total_loss: float = 0.0
-    total_correct: int = 0
+    # Накопление на GPU исключает синхронизацию на каждом батче.
+    total_loss: torch.Tensor | None = None
+    total_correct: torch.Tensor | None = None
     total_examples: int = 0
 
     def update(
@@ -24,28 +25,28 @@ class _RunningMetrics:
         labels: torch.Tensor,
         loss: torch.Tensor,
     ) -> None:
-        """Добавляет результаты одного батча."""
         batch_size = labels.size(0)
 
-        self.total_loss += float(loss.item()) * batch_size
-        self.total_correct += int(
-            (logits.argmax(dim=1) == labels).sum().item()
-        )
+        batch_loss = loss.detach().to(torch.float64) * batch_size
+        batch_correct = (logits.detach().argmax(dim=1) == labels).sum()
+        self.total_loss = (batch_loss if self.total_loss is None
+                           else self.total_loss + batch_loss)
+        self.total_correct = (batch_correct if self.total_correct is None
+                              else self.total_correct + batch_correct)
         self.total_examples += batch_size
 
     def result(self) -> tuple[float, float]:
-        """Возвращает средние loss и accuracy."""
         if self.total_examples == 0:
             return 0.0, 0.0
 
-        average_loss = self.total_loss / self.total_examples
-        accuracy = self.total_correct / self.total_examples
+        assert self.total_loss is not None and self.total_correct is not None
+        average_loss = float(self.total_loss.item()) / self.total_examples
+        accuracy = int(self.total_correct.item()) / self.total_examples
 
         return average_loss, accuracy
 
 
 def seed_everything(seed: int) -> None:
-    """Фиксирует генераторы случайных чисел для воспроизводимости."""
     random.seed(seed)
     np.random.seed(seed)
     torch.manual_seed(seed)
@@ -59,7 +60,6 @@ def _move_batch_to_device(
     labels: torch.Tensor,
     device: torch.device,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Переносит изображения и метки на выбранное устройство."""
     return (
         images.to(device, non_blocking=True),
         labels.to(device, non_blocking=True),
@@ -75,7 +75,7 @@ def train_model(
     weight_decay: float,
     device: torch.device,
 ) -> tuple[float, float]:
-    """Обучает модель и возвращает средние loss и accuracy."""
+    """Выполняет локальный SGD и вычисляет средние метрики обучения."""
     criterion = nn.CrossEntropyLoss()
     optimizer = torch.optim.SGD(
         model.parameters(),
@@ -118,7 +118,6 @@ def evaluate_model(
     loader: DataLoader,
     device: torch.device,
 ) -> tuple[float, float]:
-    """Оценивает модель и возвращает средние loss и accuracy."""
     criterion = nn.CrossEntropyLoss()
 
     model.eval()
@@ -147,7 +146,6 @@ def _safe_divide(
     numerator: np.ndarray,
     denominator: np.ndarray,
 ) -> np.ndarray:
-    """Выполняет поэлементное деление с заменой деления на ноль на 0."""
     result = np.zeros_like(numerator, dtype=np.float64)
 
     np.divide(
@@ -168,7 +166,6 @@ def _empty_classification_result(
     np.ndarray,
     dict[str, Any],
 ]:
-    """Формирует нулевой результат для пустого DataLoader."""
     metrics = {
         "loss": 0.0,
         "accuracy": 0.0,
@@ -195,7 +192,6 @@ def _classification_metrics(
     total_loss: float,
     total_examples: int,
 ) -> tuple[dict[str, float], dict[str, Any]]:
-    """Вычисляет общие и поклассовые метрики по confusion matrix."""
     true_positive = np.diag(confusion_matrix).astype(np.float64)
     predicted_count = confusion_matrix.sum(axis=0).astype(np.float64)
     support = confusion_matrix.sum(axis=1).astype(np.float64)
@@ -253,23 +249,19 @@ def evaluate_classification(
     np.ndarray,
     dict[str, Any],
 ]:
-    """
-    Выполняет полную оценку многоклассовой модели.
+    """Вычисляет loss, accuracy, precision, recall и F1 для всех классов.
 
-    Возвращает общие метрики, confusion matrix и поклассовые
-    precision, recall, F1 и support. Строки confusion matrix
-    соответствуют истинным классам, столбцы — предсказанным.
+    Строки матрицы ошибок — истинные классы, столбцы — предсказанные.
     """
     criterion = nn.CrossEntropyLoss()
 
     model.eval()
 
-    total_loss = 0.0
+    total_loss = torch.zeros((), device=device, dtype=torch.float64)
     total_examples = 0
-    confusion_matrix = np.zeros(
-        (num_classes, num_classes),
-        dtype=np.int64,
-    )
+    # Матрица ошибок агрегируется на GPU без копирования каждого батча.
+    confusion_counts = torch.zeros(num_classes * num_classes,
+                                   device=device, dtype=torch.int64)
 
     for images, labels in loader:
         images, labels = _move_batch_to_device(
@@ -283,18 +275,12 @@ def evaluate_classification(
         predictions = logits.argmax(dim=1)
 
         batch_size = labels.size(0)
-        total_loss += float(loss.item()) * batch_size
+        total_loss += loss.detach().to(torch.float64) * batch_size
         total_examples += batch_size
+        pair_ids = labels.to(torch.int64) * num_classes + predictions.to(torch.int64)
+        confusion_counts += torch.bincount(pair_ids, minlength=num_classes * num_classes)
 
-        labels_numpy = labels.detach().cpu().numpy().astype(np.int64)
-        predictions_numpy = predictions.detach().cpu().numpy().astype(np.int64)
-
-        np.add.at(
-            confusion_matrix,
-            (labels_numpy, predictions_numpy),
-            1,
-        )
-
+    confusion_matrix = confusion_counts.reshape(num_classes, num_classes).cpu().numpy()
     if total_examples == 0:
         return _empty_classification_result(
             num_classes=num_classes,
@@ -303,7 +289,7 @@ def evaluate_classification(
 
     metrics, details = _classification_metrics(
         confusion_matrix=confusion_matrix,
-        total_loss=total_loss,
+        total_loss=float(total_loss.item()),
         total_examples=total_examples,
     )
 
