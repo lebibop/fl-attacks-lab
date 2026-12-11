@@ -1,0 +1,9 @@
+{
+  "data_preparation_seconds": 0.001,
+  "flower_run_seconds": 9406.983,
+  "plots_seconds": 1.807,
+  "gpu_visibility": "auto",
+  "client_torch_threads": "1",
+  "max_clients_per_gpu": "2",
+  "num_clients": 20
+}
