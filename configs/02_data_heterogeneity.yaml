@@ -1,6 +1,3 @@
-# Исследование 2. Влияние IID/Non-IID на устойчивость FedAvg.
-# Все сценарии используют единый протокол обучения и фиксированную силу атаки.
-
 defaults:
   dataset: cifar10
   data-root: data
@@ -25,7 +22,6 @@ defaults:
 experiments:
 
   # IID: равномерное случайное распределение.
-
   - name: clean_iid
     attack: none
     malicious-fraction: 0.0
@@ -52,7 +48,6 @@ experiments:
     random-update-scale: 5.0
 
   # Dirichlet, alpha=10.0: слабая неоднородность.
-
   - name: clean_a10
     attack: none
     malicious-fraction: 0.0
@@ -79,7 +74,6 @@ experiments:
     random-update-scale: 5.0
 
   # Dirichlet, alpha=0.3: выраженная неоднородность.
-
   - name: clean_a03
     attack: none
     malicious-fraction: 0.0
@@ -106,7 +100,6 @@ experiments:
     random-update-scale: 5.0
 
   # Dirichlet, alpha=0.1: сильная неоднородность.
-
   - name: clean_a01
     attack: none
     malicious-fraction: 0.0

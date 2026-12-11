@@ -1,6 +1,3 @@
-# Исследование 3. Устойчивость алгоритмов агрегации при 4 атакующих.
-# Все сценарии используют единый протокол обучения и фиксированную силу атаки.
-
 defaults:
   dataset: cifar10
   data-root: data
@@ -32,7 +29,6 @@ defaults:
 experiments:
 
   # FedAvgM: momentum=0.9; серверный шаг=0.2.
-
   - name: clean_fedavgm
     attack: none
     malicious-fraction: 0.0
@@ -64,7 +60,6 @@ experiments:
     random-update-scale: 5.0
 
   # FedAdam: серверный шаг=0.1; адаптивные моменты.
-
   - name: clean_fedadam
     attack: none
     malicious-fraction: 0.0
@@ -96,7 +91,6 @@ experiments:
     random-update-scale: 5.0
 
   # FedMedian: покоординатная медиана.
-
   - name: clean_fedmedian
     attack: none
     malicious-fraction: 0.0
@@ -123,7 +117,6 @@ experiments:
     random-update-scale: 5.0
 
   # FedTrimmedAvg: beta=0.2; по 4 крайних значения с каждой стороны.
-
   - name: clean_fedtrimmedavg
     attack: none
     malicious-fraction: 0.0

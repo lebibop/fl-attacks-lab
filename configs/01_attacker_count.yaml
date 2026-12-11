@@ -1,6 +1,3 @@
-# Исследование 1. Влияние числа атакующих на FedAvg.
-# Все сценарии используют единый протокол обучения и фиксированную силу атаки.
-
 defaults:
   dataset: cifar10
   data-root: data
@@ -25,13 +22,11 @@ defaults:
 experiments:
 
   # Контроль: без отравления обновлений.
-
   - name: clean_reference
     attack: none
     malicious-fraction: 0.0
 
   # sign_flip: model-attack-scale=2.0; число атакующих — 1, 2, 4, 6, 8.
-
   - name: sign_flip_m01
     attack: sign_flip
     malicious-fraction: 0.05
@@ -58,7 +53,6 @@ experiments:
     model-attack-scale: 2.0
 
   # gaussian_noise: noise-std=5.0; число атакующих — 1, 2, 4, 6, 8.
-
   - name: gaussian_noise_m01
     attack: gaussian_noise
     malicious-fraction: 0.05
@@ -85,7 +79,6 @@ experiments:
     noise-std: 5.0
 
   # scaling: scaling-factor=10.0; число атакующих — 1, 2, 4, 6, 8.
-
   - name: scaling_m01
     attack: scaling
     malicious-fraction: 0.05
@@ -112,7 +105,6 @@ experiments:
     scaling-factor: 10.0
 
   # random_update: random-update-scale=5.0; число атакующих — 1, 2, 4, 6, 8.
-
   - name: random_update_m01
     attack: random_update
     malicious-fraction: 0.05
