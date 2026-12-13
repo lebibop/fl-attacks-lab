@@ -1,0 +1,32 @@
+{
+  "dataset": "cifar10",
+  "attack": "gaussian_noise",
+  "strategy": "fedavg",
+  "num_clients": 20,
+  "num_rounds": 100,
+  "malicious_fraction": 0.15,
+  "attack_start_round": 21,
+  "attack_end_round": -1,
+  "partition": "dirichlet",
+  "dirichlet_alpha": 1.0,
+  "final_metrics": {
+    "round": 100,
+    "clean_loss": 0.7420805298805236,
+    "clean_accuracy": 0.7742,
+    "clean_precision_macro": 0.7719162865891513,
+    "clean_recall_macro": 0.7741999999999999,
+    "clean_f1_macro": 0.7722497907675439,
+    "clean_precision_weighted": 0.7719162865891515,
+    "clean_recall_weighted": 0.7742000000000001,
+    "clean_f1_weighted": 0.7722497907675441,
+    "global_update_l2": 1.324087404895185,
+    "min_class_recall": 0.603,
+    "class_recall_std": 0.1039064964282792,
+    "train_clients_completed": 20,
+    "eval_clients_completed": 20,
+    "malicious_clients_completed": 3,
+    "malicious_sample_share": 0.12775555555555557,
+    "global_eval_seconds": 4.326181315998838,
+    "round_seconds": 118.03069086600044
+  }
+}
