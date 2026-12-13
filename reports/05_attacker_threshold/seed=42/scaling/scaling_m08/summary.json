@@ -1,0 +1,32 @@
+{
+  "dataset": "cifar10",
+  "attack": "scaling",
+  "strategy": "fedavg",
+  "num_clients": 20,
+  "num_rounds": 100,
+  "malicious_fraction": 0.4,
+  "attack_start_round": 21,
+  "attack_end_round": -1,
+  "partition": "dirichlet",
+  "dirichlet_alpha": 1.0,
+  "final_metrics": {
+    "round": 100,
+    "clean_loss": 4.469587720489502,
+    "clean_accuracy": 0.1027,
+    "clean_precision_macro": 0.018023267863030473,
+    "clean_recall_macro": 0.10270000000000001,
+    "clean_f1_macro": 0.028171924493317197,
+    "clean_precision_weighted": 0.018023267863030476,
+    "clean_recall_weighted": 0.10270000000000001,
+    "clean_f1_weighted": 0.028171924493317197,
+    "global_update_l2": 18.216242005045338,
+    "min_class_recall": 0.0,
+    "class_recall_std": 0.2725237787790269,
+    "train_clients_completed": 20,
+    "eval_clients_completed": 20,
+    "malicious_clients_completed": 8,
+    "malicious_sample_share": 0.3658,
+    "global_eval_seconds": 4.174790088000009,
+    "round_seconds": 110.6843273659997
+  }
+}

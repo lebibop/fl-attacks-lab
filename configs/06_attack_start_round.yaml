@@ -1,0 +1,99 @@
+defaults:
+  dataset: cifar10
+  data-root: data
+  num-clients: 20
+  fraction-train: 1.0
+  fraction-evaluate: 1.0
+  strategy: fedavg
+  learning-rate: 0.02
+  momentum: 0.9
+  weight-decay: 0.0001
+  local-epochs: 2
+  batch-size: 64
+  partition: dirichlet
+  dirichlet-alpha: 1.0
+  val-fraction: 0.1
+  malicious-fraction: 0.2
+  attack-start-round: 21
+  attack-end-round: -1
+  seed: 42
+  num-server-rounds: 100
+
+experiments:
+
+  # Уже предусмотрен в 01_attacker_count.yaml
+  # - name: clean_reference
+  #   attack: none
+  #   malicious-fraction: 0.0
+
+  # --- sign_flip: старт 1 / 21 / 50; model-attack-scale=2.0 ---
+
+  - name: sign_flip_start01
+    attack: sign_flip
+    attack-start-round: 1
+    model-attack-scale: 2.0
+
+  # Уже предусмотрен в 01_attacker_count.yaml
+  # - name: sign_flip_m04
+  #   attack: sign_flip
+  #   attack-start-round: 21
+  #   model-attack-scale: 2.0
+
+  - name: sign_flip_start50
+    attack: sign_flip
+    attack-start-round: 50
+    model-attack-scale: 2.0
+
+  # --- gaussian_noise: старт 1 / 21 / 50; noise-std=5.0 ---
+
+  - name: gaussian_noise_start01
+    attack: gaussian_noise
+    attack-start-round: 1
+    noise-std: 5.0
+
+  # Уже предусмотрен в 01_attacker_count.yaml
+  # - name: gaussian_noise_m04
+  #   attack: gaussian_noise
+  #   attack-start-round: 21
+  #   noise-std: 5.0
+
+  - name: gaussian_noise_start50
+    attack: gaussian_noise
+    attack-start-round: 50
+    noise-std: 5.0
+
+  # --- scaling: старт 1 / 21 / 50; scaling-factor=10.0 ---
+
+  - name: scaling_start01
+    attack: scaling
+    attack-start-round: 1
+    scaling-factor: 10.0
+
+  # Уже предусмотрен в 01_attacker_count.yaml
+  # - name: scaling_m04
+  #   attack: scaling
+  #   attack-start-round: 21
+  #   scaling-factor: 10.0
+
+  - name: scaling_start50
+    attack: scaling
+    attack-start-round: 50
+    scaling-factor: 10.0
+
+  # --- random_update: старт 1 / 21 / 50; random-update-scale=5.0 ---
+
+  - name: random_update_start01
+    attack: random_update
+    attack-start-round: 1
+    random-update-scale: 5.0
+
+  # Уже предусмотрен в 01_attacker_count.yaml
+  # - name: random_update_m04
+  #   attack: random_update
+  #   attack-start-round: 21
+  #   random-update-scale: 5.0
+
+  - name: random_update_start50
+    attack: random_update
+    attack-start-round: 50
+    random-update-scale: 5.0
